@@ -10,6 +10,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -28,6 +29,7 @@ namespace LessonLedger {
     public string Id { get; set; }
     public string StudentId { get; set; }
     public string EventKey { get; set; }
+    public string CalendarStudentName { get; set; }
     public string Title { get; set; }
     public string TimeUtc { get; set; }
     public string Kind { get; set; }
@@ -47,6 +49,15 @@ namespace LessonLedger {
     public bool Undone { get; set; }
     public Payment() { Id = Guid.NewGuid().ToString("N"); }
   }
+  public class StudentChange {
+    public string Id { get; set; }
+    public string StudentId { get; set; }
+    public string TimeUtc { get; set; }
+    public string Kind { get; set; }
+    public long Sequence { get; set; }
+    public string RestoredBy { get; set; }
+    public StudentChange() { Id = Guid.NewGuid().ToString("N"); }
+  }
   public class Settings {
     public string Marker { get; set; }
     public string TrackingDate { get; set; }
@@ -61,10 +72,12 @@ namespace LessonLedger {
     public List<Student> Students { get; set; }
     public List<Entry> Entries { get; set; }
     public List<Payment> Payments { get; set; }
-    public State() { Schema = 1; Settings = new Settings(); Students = new List<Student>(); Entries = new List<Entry>(); Payments = new List<Payment>(); }
+    public List<StudentChange> StudentChanges { get; set; }
+    public State() { Schema = 1; Settings = new Settings(); Students = new List<Student>(); Entries = new List<Entry>(); Payments = new List<Payment>(); StudentChanges = new List<StudentChange>(); }
   }
   public class ScheduledLesson {
     public string Key { get; set; }
+    public string SeriesKey { get; set; }
     public string StudentName { get; set; }
     public string Title { get; set; }
     public string StartUtc { get; set; }
@@ -72,7 +85,24 @@ namespace LessonLedger {
   public class CalendarCache {
     public List<ScheduledLesson> Events { get; set; }
     public string SyncedUtc { get; set; }
+    public List<ScheduledLesson> RetainedLessons { get; set; }
+    public List<string> ExcludedEventKeys { get; set; }
+    public List<string> CancelledSeriesKeys { get; set; }
+    public int SkippedCalendarGroups { get; set; }
     public CalendarCache() { Events = new List<ScheduledLesson>(); }
+    public void RetainMissingDueLessons(CalendarCache previous, Ledger ledger, DateTime nowUtc) {
+      var currentKeys = new HashSet<string>(Events.Select(e => e.Key));
+      var excludedKeys = new HashSet<string>(ExcludedEventKeys ?? Enumerable.Empty<string>());
+      var cancelledSeries = new HashSet<string>(CancelledSeriesKeys ?? Enumerable.Empty<string>());
+      DateTime trackingStart = Time.TrackingStart(ledger.Data.Settings);
+      RetainedLessons = previous.Events.Concat(previous.RetainedLessons ?? Enumerable.Empty<ScheduledLesson>())
+        .Where(lesson => {
+          DateTime start = Time.Utc(lesson.StartUtc);
+          return start >= trackingStart && start <= nowUtc && !ledger.Answered(lesson) &&
+            !currentKeys.Contains(lesson.Key) && !excludedKeys.Contains(lesson.Key) &&
+            !cancelledSeries.Contains(lesson.SeriesKey);
+        }).ToList();
+    }
   }
   public class UpcomingLesson {
     public string Key { get; set; }
@@ -88,6 +118,7 @@ namespace LessonLedger {
       if (nowUtc > from) from = nowUtc;
       var rows = new List<UpcomingLesson>();
       foreach (var lesson in cache == null || cache.Events == null ? new List<ScheduledLesson>() : cache.Events) {
+        if (ledger.IsRemoved(lesson.StudentName)) continue;
         DateTime start = Time.Utc(lesson.StartUtc);
         if (start < from) continue;
         var student = ledger.Match(lesson.StudentName);
@@ -114,18 +145,64 @@ namespace LessonLedger {
   }
   public class Ledger {
     public State Data;
-    public Ledger(State data) { Data = data; }
-    public static string NameKey(string name) { return (name ?? "").Trim().ToUpperInvariant(); }
-    public Student Match(string name) { return Data.Students.FirstOrDefault(s => s.Active && NameKey(s.CalendarName) == NameKey(name)); }
+    public Ledger(State data) { Data = data; if (Data.StudentChanges == null) Data.StudentChanges = new List<StudentChange>(); }
+    public static string NameKey(string name) { return Regex.Replace((name ?? "").Trim(), @"\s+", " ").ToUpperInvariant(); }
+    public Student Match(string name) {
+      string key = NameKey(name);
+      var matches = Data.Students.Where(s => s.Active && NameKey(s.CalendarName) == key).Take(2).ToList();
+      return matches.Count == 1 ? matches[0] : null;
+    }
+    public bool IsRemoved(string name) {
+      string key = NameKey(name);
+      return Data.Students.Any(s => !s.Active && NameKey(s.CalendarName) == key) &&
+        !Data.Students.Any(s => s.Active && NameKey(s.CalendarName) == key);
+    }
+    public List<ScheduledLesson> PendingLessons(CalendarCache cache, DateTime nowUtc) {
+      DateTime from = Time.TrackingStart(Data.Settings);
+      return cache.Events.Concat(cache.RetainedLessons ?? Enumerable.Empty<ScheduledLesson>())
+        .Select(e => new { Lesson = e, Start = Time.Utc(e.StartUtc) })
+        .Where(e => e.Start >= from && e.Start <= nowUtc && !IsRemoved(e.Lesson.StudentName) && !Answered(e.Lesson))
+        .OrderBy(e => e.Start).ThenBy(e => e.Lesson.Key, StringComparer.Ordinal).Select(e => e.Lesson).ToList();
+    }
+    public StudentChange RemoveStudent(Student student) {
+      var target = student == null ? null : Data.Students.FirstOrDefault(s => s.Id == student.Id);
+      if (target == null || !target.Active) throw new InvalidOperationException("This student has already been removed or could not be found.");
+      var change = new StudentChange { StudentId = target.Id, TimeUtc = Time.Now(), Kind = "removed", Sequence = ++Data.Sequence };
+      target.Active = false; Data.StudentChanges.Add(change); return change;
+    }
+    public bool CanRestoreStudent(StudentChange removal) {
+      if (removal == null || removal.Kind != "removed" || removal.RestoredBy != null) return false;
+      var recorded = Data.StudentChanges.FirstOrDefault(c => c.Id == removal.Id);
+      if (recorded == null || recorded.RestoredBy != null) return false;
+      var student = Data.Students.FirstOrDefault(s => s.Id == recorded.StudentId);
+      var latest = Data.StudentChanges.Where(c => c.StudentId == recorded.StudentId).OrderByDescending(c => c.Sequence).FirstOrDefault();
+      return student != null && !student.Active && latest != null && latest.Id == recorded.Id;
+    }
+    public void RestoreStudent(StudentChange removal) {
+      if (!CanRestoreStudent(removal)) throw new InvalidOperationException("This removal has already been restored or replaced by a newer removal.");
+      var recorded = Data.StudentChanges.First(c => c.Id == removal.Id);
+      var restored = new StudentChange { StudentId = recorded.StudentId, TimeUtc = Time.Now(), Kind = "restored", Sequence = ++Data.Sequence };
+      Data.Students.First(s => s.Id == recorded.StudentId).Active = true;
+      recorded.RestoredBy = restored.Id; Data.StudentChanges.Add(restored);
+    }
     public int Count(Student student) { return Data.Entries.Where(e => e.StudentId == student.Id && e.PaidBy == null).Sum(e => e.Count); }
     public decimal Balance(Student student) { return Data.Entries.Where(e => e.StudentId == student.Id && e.PaidBy == null).Sum(e => e.Amount); }
-    public bool Answered(string key) { return Data.Entries.Any(e => e.EventKey == key); }
+    public bool Answered(ScheduledLesson lesson) {
+      return Data.Entries.Any(e => e.EventKey == lesson.Key &&
+        (e.Kind != "skipped" || Time.Utc(e.TimeUtc) == Time.Utc(lesson.StartUtc)));
+    }
     public void Answer(ScheduledLesson lesson, Student student, bool yes) {
-      if (Answered(lesson.Key)) return;
-      if (yes && student.Price <= 0) throw new InvalidOperationException("Set this student's lesson price first.");
-      Data.Entries.Add(new Entry { StudentId = student.Id, EventKey = lesson.Key, Title = lesson.Title,
-        TimeUtc = lesson.StartUtc, Kind = yes ? "lesson" : "skipped", Count = yes ? 1 : 0,
-        Amount = yes ? student.Price : 0, Sequence = ++Data.Sequence });
+      if (Answered(lesson)) return;
+      if (yes && (student == null || student.Price <= 0)) throw new InvalidOperationException("Set this student's lesson price first.");
+      RecordAnswer(lesson, student, yes ? "lesson" : "skipped", yes ? 1 : 0, yes ? student.Price : 0);
+    }
+    public void RecordAlreadyCounted(ScheduledLesson lesson, Student student) {
+      if (!Answered(lesson)) RecordAnswer(lesson, student, "already-counted", 0, 0);
+    }
+    void RecordAnswer(ScheduledLesson lesson, Student student, string kind, int count, decimal amount) {
+      Data.Entries.Add(new Entry { StudentId = student == null ? null : student.Id,
+        CalendarStudentName = lesson.StudentName, EventKey = lesson.Key, Title = lesson.Title,
+        TimeUtc = lesson.StartUtc, Kind = kind, Count = count, Amount = amount, Sequence = ++Data.Sequence });
     }
     public void SetTotals(Student student, int count, decimal amount) {
       if (count < 0 || amount < 0) throw new InvalidOperationException("Counts and balances must be zero or greater.");
@@ -138,12 +215,12 @@ namespace LessonLedger {
       int count = Count(student); decimal balance = Balance(student);
       if (count == 0 && balance == 0) return null;
       var payment = new Payment { StudentId = student.Id, TimeUtc = Time.Now(), Count = count, Amount = balance, Sequence = ++Data.Sequence };
-      foreach (var entry in Data.Entries.Where(e => e.StudentId == student.Id && e.PaidBy == null && e.Kind != "skipped")) entry.PaidBy = payment.Id;
+      foreach (var entry in Data.Entries.Where(e => e.StudentId == student.Id && e.PaidBy == null && (e.Count != 0 || e.Amount != 0))) entry.PaidBy = payment.Id;
       Data.Payments.Add(payment); return payment;
     }
     public bool CanUndo(Payment payment) {
       if (payment == null || payment.Undone) return false;
-      return !Data.Entries.Any(e => e.StudentId == payment.StudentId && e.Sequence > payment.Sequence) &&
+      return !Data.Entries.Any(e => e.StudentId == payment.StudentId && e.Sequence > payment.Sequence && (e.Count != 0 || e.Amount != 0)) &&
         !Data.Payments.Any(p => p.StudentId == payment.StudentId && p.Sequence > payment.Sequence && !p.Undone);
     }
     public void Undo(Payment payment) {
@@ -163,10 +240,14 @@ namespace LessonLedger {
     }
     static void Validate(State state) {
       if (state == null || state.Schema != 1 || state.Settings == null || state.Students == null || state.Entries == null || state.Payments == null) throw new InvalidDataException("Invalid records.");
+      if (state.StudentChanges == null) state.StudentChanges = new List<StudentChange>();
       if (String.IsNullOrWhiteSpace(state.Settings.Marker)) throw new InvalidDataException("Missing lesson marker.");
       Time.TrackingStart(state.Settings);
       if (state.Students.Select(s => s.Id).Distinct().Count() != state.Students.Count) throw new InvalidDataException("Duplicate students.");
-      if (state.Entries.Where(e => e.EventKey != null).Select(e => e.EventKey).Distinct().Count() != state.Entries.Count(e => e.EventKey != null)) throw new InvalidDataException("Duplicate lessons.");
+      var answers = state.Entries.Where(e => e.EventKey != null);
+      if (answers.Where(e => e.Kind != "skipped").GroupBy(e => e.EventKey).Any(group => group.Count() > 1) ||
+          answers.GroupBy(e => new { e.EventKey, Start = Time.Utc(e.TimeUtc) }).Any(group => group.Count() > 1))
+        throw new InvalidDataException("Duplicate lessons.");
     }
     public void Save(State state) { Validate(state); AtomicWrite(FilePath, Json.Write(state), true); }
     public static void AtomicWrite(string path, string value, bool backup) {
@@ -346,8 +427,9 @@ namespace LessonLedger {
     public decimal Price { get { return price.Value; } }
     public int LessonCount { get { return (int)count.Value; } }
     public decimal Amount { get { return amount.Value; } }
-    public StudentDialog(Student student, int existingCount, decimal existingAmount, string currency) {
-      Theme.Dialog(this, student == null ? "Add student" : "Edit " + student.Name, 430, 448);
+    public bool RemoveRequested { get; private set; }
+    public StudentDialog(Student student, int existingCount, decimal existingAmount, string currency, bool canRemove) {
+      Theme.Dialog(this, canRemove ? "Edit " + student.Name : "Add student", 430, canRemove ? 494 : 448);
       Controls.Add(Theme.Label("STUDENT DETAILS", 24, 22, 380, 24, 10, Theme.Accent, FontStyle.Bold));
       Controls.Add(Theme.Label("Display name", 24, 62, 180, 24, 9, Theme.Muted, FontStyle.Regular));
       name = Theme.TextBox(24, 87, 380, student == null ? "" : student.Name); Controls.Add(name);
@@ -361,8 +443,14 @@ namespace LessonLedger {
       count = Theme.Number(24, 312, 180, existingCount, 0); amount = Theme.Number(224, 312, 180, existingAmount, 2);
       Controls.Add(count); Controls.Add(amount);
       error = Theme.Label("Enter an existing balance here. Price changes affect future lessons.", 24, 350, 380, 38, 8.5f, Theme.Muted, FontStyle.Regular); Controls.Add(error);
-      var cancel = Theme.Button("Cancel", 224, 394, 80, 32, false); cancel.DialogResult = DialogResult.Cancel; Controls.Add(cancel); CancelButton = cancel;
-      var save = Theme.Button("Save", 314, 394, 90, 32, true); Controls.Add(save); AcceptButton = save;
+      int buttonsTop = canRemove ? 440 : 394;
+      if (canRemove) {
+        Controls.Add(Theme.Label("Remove hides this student and keeps all records.\nYou can restore them from History.", 24, 389, 380, 35, 8.5f, Theme.Muted, FontStyle.Regular));
+        var remove = Theme.Button("Remove student", 24, buttonsTop, 140, 32, false); remove.ForeColor = Color.FromArgb(250, 150, 150); Controls.Add(remove);
+        remove.Click += delegate { RemoveRequested = true; DialogResult = DialogResult.OK; Close(); };
+      }
+      var cancel = Theme.Button("Cancel", 224, buttonsTop, 80, 32, false); cancel.DialogResult = DialogResult.Cancel; Controls.Add(cancel); CancelButton = cancel;
+      var save = Theme.Button("Save", 314, buttonsTop, 90, 32, true); Controls.Add(save); AcceptButton = save;
       save.Click += delegate {
         if (StudentName.Length == 0) { error.Text = "Enter a student name."; return; }
         if (calendarName.Text.Trim().Length == 0) calendarName.Text = StudentName;
@@ -419,8 +507,9 @@ namespace LessonLedger {
     }
   }
   public class HistoryDialog : Form {
-    Ledger ledger; ListView list; Button undo;
+    Ledger ledger; ListView list; Button undo, restore;
     public Payment SelectedPayment;
+    public StudentChange SelectedRemoval;
     public HistoryDialog(Ledger current, string currency) {
       ledger = current; Theme.Dialog(this, "Lesson and payment history", 740, 466);
       Controls.Add(Theme.Label("LESSONS & PAYMENTS", 20, 18, 690, 28, 11, Theme.Accent, FontStyle.Bold));
@@ -430,8 +519,10 @@ namespace LessonLedger {
       var rows = new List<Tuple<long, ListViewItem>>();
       foreach (var entry in ledger.Data.Entries) {
         var student = ledger.Data.Students.FirstOrDefault(s => s.Id == entry.StudentId);
-        string action = entry.Kind == "lesson" ? (entry.PaidBy == null ? "Lesson (unpaid)" : "Lesson (paid)") : entry.Kind == "skipped" ? "Did not happen" : "Balance correction";
-        var item = new ListViewItem(new string[] { Time.Local(entry.TimeUtc).ToString("dd MMM yyyy HH:mm"), student == null ? "Student" : student.Name, action, entry.Count.ToString(), Money(entry.Amount, currency) });
+        string action = entry.Kind == "lesson" ? (entry.PaidBy == null ? "Lesson (unpaid)" : "Lesson (paid)") :
+          entry.Kind == "skipped" ? "Did not happen" : entry.Kind == "already-counted" ? "Already counted" : "Balance correction";
+        string studentName = student == null ? entry.CalendarStudentName ?? "Student" : student.Name;
+        var item = new ListViewItem(new string[] { Time.Local(entry.TimeUtc).ToString("dd MMM yyyy HH:mm"), studentName, action, entry.Count.ToString(), Money(entry.Amount, currency) });
         rows.Add(Tuple.Create(entry.Sequence, item));
       }
       foreach (var payment in ledger.Data.Payments) {
@@ -440,11 +531,23 @@ namespace LessonLedger {
           payment.Undone ? "Payment (undone)" : "Payment received", payment.Count.ToString(), Money(payment.Amount, currency) }); item.Tag = payment;
         rows.Add(Tuple.Create(payment.Sequence, item));
       }
+      foreach (var change in ledger.Data.StudentChanges) {
+        var student = ledger.Data.Students.FirstOrDefault(s => s.Id == change.StudentId);
+        string action = change.Kind == "removed" ? (change.RestoredBy == null ? "Student removed" : "Removal undone") : "Student restored";
+        var item = new ListViewItem(new string[] { Time.Local(change.TimeUtc).ToString("dd MMM yyyy HH:mm"), student == null ? "Student" : student.Name, action, "-", "-" });
+        item.Tag = change; rows.Add(Tuple.Create(change.Sequence, item));
+      }
       foreach (var row in rows.OrderByDescending(r => r.Item1)) list.Items.Add(row.Item2);
       Controls.Add(list);
       undo = Theme.Button("Undo selected payment", 20, 412, 200, 32, false); undo.Enabled = false; Controls.Add(undo);
-      list.SelectedIndexChanged += delegate { SelectedPayment = list.SelectedItems.Count == 1 ? list.SelectedItems[0].Tag as Payment : null; undo.Enabled = ledger.CanUndo(SelectedPayment); };
+      restore = Theme.Button("Restore student", 232, 412, 150, 32, false); restore.Enabled = false; Controls.Add(restore);
+      list.SelectedIndexChanged += delegate {
+        object selected = list.SelectedItems.Count == 1 ? list.SelectedItems[0].Tag : null;
+        SelectedPayment = selected as Payment; SelectedRemoval = selected as StudentChange;
+        undo.Enabled = ledger.CanUndo(SelectedPayment); restore.Enabled = ledger.CanRestoreStudent(SelectedRemoval);
+      };
       undo.Click += delegate { DialogResult = DialogResult.OK; Close(); };
+      restore.Click += delegate { DialogResult = DialogResult.OK; Close(); };
       var close = Theme.Button("Close", 620, 412, 100, 32, true); close.DialogResult = DialogResult.Cancel; Controls.Add(close); CancelButton = close;
     }
     static string Money(decimal amount, string currency) { return amount.ToString("0.00", CultureInfo.InvariantCulture) + " " + currency; }
@@ -483,7 +586,9 @@ namespace LessonLedger {
         try { lastSync = "Last successful sync: " + Time.Local(cache.SyncedUtc).ToString("dd MMM yyyy HH:mm", CultureInfo.InvariantCulture); }
         catch { lastSync = "Last sync time unavailable"; }
       }
-      string information = rows.Count + (rows.Count == 1 ? " upcoming lesson" : " upcoming lessons") + "  |  Times: Europe/Vilnius\n" + lastSync + (isSyncing() ? "  |  Sync in progress..." : "");
+      string syncNote = isSyncing() ? "  |  Sync in progress..." :
+        cache != null && cache.SkippedCalendarGroups > 0 ? "  |  Some events could not be read" : "";
+      string information = rows.Count + (rows.Count == 1 ? " upcoming lesson" : " upcoming lessons") + "  |  Times: Europe/Vilnius\n" + lastSync + syncNote;
       if (details.Text != information) details.Text = information;
       string emptyText = hasSync ? "No upcoming lessons in the latest calendar sync.\nClose this list and click Sync to check for calendar updates." : "No calendar lessons downloaded yet.\nConnect your calendar in Settings, then click Sync.";
       if (empty.Text != emptyText) empty.Text = emptyText;
@@ -539,7 +644,12 @@ namespace LessonLedger {
       tray = new NotifyIcon { Text = "Lesson Ledger", Icon = SystemIcons.Information, Visible = !preview, ContextMenuStrip = menu };
       tray.DoubleClick += delegate { OpenSettings(); };
       FormClosing += delegate { timer.Stop(); settingsTimer.Stop(); tray.Visible = false; tray.Dispose(); };
-      timer.Interval = 15000; timer.Tick += delegate { if (!modal) { AttachDesktop(); Render(false); if (DateTime.UtcNow - lastAttempt > TimeSpan.FromMinutes(5)) StartSync(false); } };
+      timer.Interval = 15000;
+      timer.Tick += delegate {
+        Render(false);
+        if (!modal) AttachDesktop();
+        if (DateTime.UtcNow - lastAttempt > TimeSpan.FromMinutes(5)) StartSync(false);
+      };
       settingsTimer.Interval = 500; settingsTimer.Tick += delegate {
         if (!modal && inspection && Program.InspectionFinished.WaitOne(0)) {
           inspection = false;
@@ -569,6 +679,12 @@ namespace LessonLedger {
       IntPtr foreground = Native.GetForegroundWindow();
       if (foreground != lastForeground || Native.IsIconic(Handle) || !Native.IsWindow(desktopParent)) AttachDesktop();
     }
+    Rectangle DesktopWorkingArea() {
+      var screens = Screen.AllScreens;
+      int monitor = ledger.Data.Settings.Monitor;
+      if (preview || monitor < 0) return Screen.PrimaryScreen.WorkingArea;
+      return screens[Math.Min(monitor, screens.Length - 1)].WorkingArea;
+    }
     void AttachDesktop() {
       if (preview || modal || IsDisposed) return;
       IntPtr host = Native.DesktopHost();
@@ -577,8 +693,7 @@ namespace LessonLedger {
       // child parenting nor shell ownership is required to manage the desktop order.
       if (Native.GetWindow(Handle, 4) != IntPtr.Zero) Native.SetOwner(Handle, IntPtr.Zero);
       desktopParent = host;
-      var screens = Screen.AllScreens; int index = ledger.Data.Settings.Monitor < 0 ? Array.FindIndex(screens, s => s.Primary) : Math.Max(0, Math.Min(ledger.Data.Settings.Monitor, screens.Length - 1));
-      var area = screens[index].WorkingArea;
+      var area = DesktopWorkingArea();
       lastForeground = Native.GetForegroundWindow();
       string foregroundClass = Native.ClassName(lastForeground);
       bool desktopShowing = lastForeground == host || foregroundClass == "Progman" || foregroundClass == "WorkerW" || foregroundClass == "SHELLDLL_DefView";
@@ -610,9 +725,7 @@ namespace LessonLedger {
     }
     string Money(decimal amount) { return amount.ToString("0.00", CultureInfo.InvariantCulture) + " " + ledger.Data.Settings.Currency; }
     List<ScheduledLesson> Pending() {
-      DateTime from = Time.TrackingStart(ledger.Data.Settings);
-      return cache.Events.Where(e => Time.Utc(e.StartUtc) >= from && Time.Utc(e.StartUtc) <= DateTime.UtcNow && !ledger.Answered(e.Key))
-        .OrderBy(e => e.StartUtc).ThenBy(e => e.Key).ToList();
+      return ledger.PendingLessons(cache, DateTime.UtcNow);
     }
     void Mutate(Action change) {
       string snapshot = Json.Write(ledger.Data);
@@ -628,12 +741,17 @@ namespace LessonLedger {
       pendingIndex = pending.Count == 0 ? 0 : Math.Max(0, Math.Min(pendingIndex, pending.Count - 1));
       var selected = pending.Count == 0 ? null : pending[pendingIndex];
       var selectedStudent = selected == null ? null : ledger.Match(selected.StudentName);
+      bool missingFromCalendar = selected != null && cache.RetainedLessons != null && cache.RetainedLessons.Contains(selected);
       string studentSignature = Json.Write(new { Students = active.Select(s => new { Student = s, Count = ledger.Count(s), Balance = ledger.Balance(s) }).ToArray(), Currency = ledger.Data.Settings.Currency });
       string questionSignature = Json.Write(new { Count = pending.Count, Index = pendingIndex, Lesson = selected,
-        StudentId = selectedStudent == null ? null : selectedStudent.Id, Price = selectedStudent == null ? 0 : selectedStudent.Price, Currency = ledger.Data.Settings.Currency });
+        StudentId = selectedStudent == null ? null : selectedStudent.Id, Price = selectedStudent == null ? 0 : selectedStudent.Price,
+        Currency = ledger.Data.Settings.Currency, MissingFromCalendar = missingFromCalendar });
       bool updateStudents = force || studentSignature != lastStudents;
       bool updateQuestion = force || questionSignature != lastQuestion;
-      if (!updateStudents && !updateQuestion) { if (!preview) WriteDiagnostics(); return; }
+      if (!updateStudents && !updateQuestion) {
+        if (LayoutWidget(pending.Count > 0) && !preview) AttachDesktop();
+        return;
+      }
       SuspendLayout();
       if (updateStudents) {
         students.SuspendLayout();
@@ -644,17 +762,20 @@ namespace LessonLedger {
         }
         foreach (var student in active) {
           var panel = new Panel { Size = new Size(360, 76), BackColor = Theme.Card, Margin = new Padding(0, 0, 0, 8) };
-          panel.Controls.Add(Theme.Label(student.Name, 13, 9, 191, 25, 12, Theme.Light, FontStyle.Bold));
+          var name = Theme.Label(student.Name, 13, 9, 183, 25, 12, Theme.Light, FontStyle.Bold);
+          name.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right; panel.Controls.Add(name);
           int lessonCount = ledger.Count(student);
-          panel.Controls.Add(Theme.Label(lessonCount + (lessonCount == 1 ? " unpaid lesson" : " unpaid lessons"), 13, 40, 189, 23, 9, Theme.Muted, FontStyle.Regular));
-          var balance = Theme.Label(Money(ledger.Balance(student)), 203, 9, 144, 25, 12, Theme.Accent, FontStyle.Bold); balance.TextAlign = ContentAlignment.TopRight; panel.Controls.Add(balance);
-          var edit = Theme.Button("Edit", 211, 39, 61, 26, false); edit.Click += delegate { EditStudent(student, null); }; panel.Controls.Add(edit);
-          var paid = Theme.Button("Paid", 281, 39, 65, 26, true); paid.Enabled = ledger.Count(student) != 0 || ledger.Balance(student) != 0; paid.Click += delegate { Mutate(delegate { ledger.Pay(student); }); }; panel.Controls.Add(paid);
+          var count = Theme.Label(lessonCount + (lessonCount == 1 ? " unpaid lesson" : " unpaid lessons"), 13, 40, 184, 23, 9, Theme.Muted, FontStyle.Regular);
+          count.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right; panel.Controls.Add(count);
+          var balance = Theme.Label(Money(ledger.Balance(student)), 203, 9, 144, 25, 12, Theme.Accent, FontStyle.Bold);
+          balance.Anchor = AnchorStyles.Top | AnchorStyles.Right; balance.TextAlign = ContentAlignment.TopRight; panel.Controls.Add(balance);
+          var edit = Theme.Button("Edit", 211, 39, 61, 26, false); edit.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+          edit.Click += delegate { EditStudent(student, null); }; panel.Controls.Add(edit);
+          var paid = Theme.Button("Paid", 281, 39, 65, 26, true); paid.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+          paid.Enabled = ledger.Count(student) != 0 || ledger.Balance(student) != 0; paid.Click += delegate { Mutate(delegate { ledger.Pay(student); }); }; panel.Controls.Add(paid);
           tips.SetToolTip(edit, student.Price > 0 ? "Lesson price: " + Money(student.Price) + ". Edit price or unpaid balance." : "Set this student's lesson price and opening balance.");
           tips.SetToolTip(paid, "Mark the full current balance as paid. Undo is available in History."); students.Controls.Add(panel);
         }
-        students.Height = students.Controls.Cast<Control>().Sum(c => c.Height + c.Margin.Vertical);
-        if (students.Controls.Count > 0) students.Height -= students.Controls[students.Controls.Count - 1].Margin.Bottom;
         students.ResumeLayout(true);
         lastStudents = studentSignature; studentRebuilds++;
       }
@@ -666,49 +787,70 @@ namespace LessonLedger {
           pendingLabel = Theme.Label((pendingIndex + 1) + " / " + pending.Count + "  TO CONFIRM", 14, 9, 240, 18, 8, Theme.Amber, FontStyle.Bold); question.Controls.Add(pendingLabel);
           if (pending.Count > 1) { var next = Theme.Button("Next", 278, 6, 68, 24, false); next.Click += delegate { pendingIndex = (pendingIndex + 1) % pending.Count; Render(false); }; question.Controls.Add(next); }
           question.Controls.Add(Theme.Label(lesson.StudentName, 14, 31, 332, 23, 11, Theme.Light, FontStyle.Bold));
-          question.Controls.Add(Theme.Label(Time.Local(lesson.StartUtc).ToString("ddd, dd MMM  HH:mm") + " - Did it happen?", 14, 56, 332, 19, 8.5f, Theme.Muted, FontStyle.Regular));
-          var no = Theme.Button("No", 256, 78, 90, 25, false); no.Click += delegate {
-            Mutate(delegate {
-              var matched = ledger.Match(lesson.StudentName);
-              if (matched == null) { matched = new Student { Name = lesson.StudentName, CalendarName = lesson.StudentName }; ledger.Data.Students.Add(matched); }
-              ledger.Answer(lesson, matched, false); pendingIndex = 0;
-            });
-          }; question.Controls.Add(no);
+          string questionText = missingFromCalendar ? "Missing from latest calendar sync" : "Did it happen?";
+          question.Controls.Add(Theme.Label(Time.Local(lesson.StartUtc).ToString("ddd, dd MMM  HH:mm") + " - " + questionText, 14, 56, 332, 19, 8.5f, Theme.Muted, FontStyle.Regular));
+          var no = Theme.Button("No", 282, 78, 64, 25, false);
+          no.Click += delegate { Mutate(delegate { ledger.Answer(lesson, ledger.Match(lesson.StudentName), false); pendingIndex = 0; }); };
+          question.Controls.Add(no);
+          var counted = Theme.Button("Already counted", 149, 78, 125, 25, false);
+          counted.Click += delegate { Mutate(delegate { ledger.RecordAlreadyCounted(lesson, ledger.Match(lesson.StudentName)); pendingIndex = 0; }); };
+          tips.SetToolTip(counted, "Record that you entered this lesson separately. This adds no charge.");
+          question.Controls.Add(counted);
           if (student == null || student.Price <= 0) {
-            var setup = Theme.Button(student == null ? "Add student / price" : "Set lesson price", 14, 78, 228, 25, true);
+            var setup = Theme.Button(student == null ? "Set up student" : "Set lesson price", 14, 78, 127, 25, true);
             setup.Click += delegate { EditStudent(student, lesson.StudentName); }; question.Controls.Add(setup);
           } else {
-            var yes = Theme.Button("Yes  + " + Money(student.Price), 14, 78, 228, 25, true);
+            var yes = Theme.Button("Yes  + " + Money(student.Price), 14, 78, 127, 25, true);
             yes.Click += delegate { Mutate(delegate { ledger.Answer(lesson, ledger.Match(lesson.StudentName), true); pendingIndex = 0; }); }; question.Controls.Add(yes);
           }
         }
         question.ResumeLayout(true);
         lastQuestion = questionSignature; questionRebuilds++;
       }
-      // Size the list for every complete row, then place the footer below it.
-      // The question card reserves space only while a confirmation is due.
+      bool layoutChanged = LayoutWidget(pending.Count > 0);
+      ResumeLayout(true); Invalidate();
+      if (!preview) { if (layoutChanged) AttachDesktop(); else WriteDiagnostics(); }
+    }
+    bool LayoutWidget(bool showQuestion) {
+      int naturalListHeight = students.Controls.Cast<Control>().Sum(c => c.Height + c.Margin.Vertical);
+      if (students.Controls.Count > 0) naturalListHeight -= students.Controls[students.Controls.Count - 1].Margin.Bottom;
+      int footerHeight = 14 + sync.Height + (showQuestion ? 15 + question.Height : 0) + 14 + syncLabel.Height + 11;
+      int available = Math.Max(0, DesktopWorkingArea().Height - (preview ? 60 : 44) - students.Top - footerHeight);
+      bool scroll = naturalListHeight > available;
+      int listHeight = Math.Min(naturalListHeight, available);
+      int width = students.Width - (scroll ? SystemInformation.VerticalScrollBarWidth : 0);
+      bool changed = students.Height != listHeight || students.AutoScroll != scroll ||
+        question.Visible != showQuestion || ClientSize.Height != students.Top + listHeight + footerHeight ||
+        students.Controls.Cast<Control>().Any(c => c.Width != width - c.Margin.Horizontal);
+      if (!changed) return false;
+      students.SuspendLayout();
+      students.AutoScroll = scroll;
+      students.AutoScrollMinSize = new Size(0, scroll ? naturalListHeight : 0);
+      students.Height = listHeight;
+      foreach (Control row in students.Controls) row.Width = width - row.Margin.Horizontal;
+      students.ResumeLayout(true);
       int actionsTop = students.Bottom + 14;
       addStudent.Top = history.Top = upcoming.Top = sync.Top = actionsTop;
-      question.Top = sync.Bottom + 15; question.Visible = pending.Count > 0;
-      syncLabel.Top = (pending.Count > 0 ? question.Bottom : sync.Bottom) + 14;
+      question.Top = sync.Bottom + 15; question.Visible = showQuestion;
+      syncLabel.Top = (showQuestion ? question.Bottom : sync.Bottom) + 14;
       int height = syncLabel.Bottom + 11;
-      bool resized = ClientSize.Height != height;
-      if (resized) ClientSize = new Size(ClientSize.Width, height);
-      ResumeLayout(true); Invalidate();
-      if (!preview) { if (resized) AttachDesktop(); else WriteDiagnostics(); }
+      if (ClientSize.Height != height) ClientSize = new Size(ClientSize.Width, height);
+      return true;
     }
     void WithDialog(Action action) {
       modal = true;
       try { action(); } catch (Exception exception) { ShowError(exception.Message); }
-      finally { modal = false; AttachDesktop(); }
+      finally { modal = false; Render(false); AttachDesktop(); }
     }
     void EditStudent(Student student, string suggestedName) {
       WithDialog(delegate {
         Student edit = student;
         if (student == null && !String.IsNullOrEmpty(suggestedName)) edit = new Student { Name = suggestedName, CalendarName = suggestedName };
-        using (var dialog = new StudentDialog(edit, student == null ? 0 : ledger.Count(student), student == null ? 0 : ledger.Balance(student), ledger.Data.Settings.Currency)) {
+        using (var dialog = new StudentDialog(edit, student == null ? 0 : ledger.Count(student), student == null ? 0 : ledger.Balance(student), ledger.Data.Settings.Currency, student != null)) {
           if (dialog.ShowDialog() != DialogResult.OK) return;
-          if (ledger.Data.Students.Any(s => s.Id != (student == null ? "" : student.Id) && Ledger.NameKey(s.CalendarName) == Ledger.NameKey(dialog.CalendarName))) { ShowError("Another student already has that calendar name."); return; }
+          if (dialog.RemoveRequested) { Mutate(delegate { ledger.RemoveStudent(student); }); return; }
+          var duplicate = ledger.Data.Students.FirstOrDefault(s => s.Id != (student == null ? "" : student.Id) && Ledger.NameKey(s.CalendarName) == Ledger.NameKey(dialog.CalendarName));
+          if (duplicate != null) { ShowError(duplicate.Active ? "Another student already has that calendar name." : "That student was removed. Restore them from History to keep their existing records."); return; }
           Mutate(delegate {
             var target = student ?? new Student(); if (student == null) ledger.Data.Students.Add(target);
             target.Name = dialog.StudentName; target.CalendarName = dialog.CalendarName; target.Price = dialog.Price; target.Active = true;
@@ -743,7 +885,9 @@ namespace LessonLedger {
     }
     void OpenHistory() {
       WithDialog(delegate { using (var history = new HistoryDialog(ledger, ledger.Data.Settings.Currency)) {
-        if (history.ShowDialog() == DialogResult.OK && history.SelectedPayment != null) Mutate(delegate { ledger.Undo(history.SelectedPayment); });
+        if (history.ShowDialog() != DialogResult.OK) return;
+        if (history.SelectedRemoval != null) Mutate(delegate { ledger.RestoreStudent(history.SelectedRemoval); });
+        else if (history.SelectedPayment != null) Mutate(delegate { ledger.Undo(history.SelectedPayment); });
       } });
     }
     void OpenUpcoming() {
@@ -787,8 +931,11 @@ namespace LessonLedger {
           if (args.Error != null) { syncStatus = "Offline - saved questions kept. Click Sync to retry."; tips.SetToolTip(syncLabel, args.Error.Message); }
           else {
             var fresh = (CalendarCache)args.Result;
+            fresh.RetainMissingDueLessons(cache, ledger, DateTime.UtcNow);
             Store.AtomicWrite(Path.Combine(store.Folder, "calendar.json"), Json.Write(fresh), false); cache = fresh;
-            syncStatus = "Synced " + Time.Local(fresh.SyncedUtc).ToString("HH:mm") + "  /  " + fresh.Events.Count + " tagged lessons";
+            syncStatus = fresh.SkippedCalendarGroups == 0
+              ? "Synced " + Time.Local(fresh.SyncedUtc).ToString("HH:mm") + "  /  " + fresh.Events.Count + " tagged lessons"
+              : "Partial sync: some calendar events could not be read";
           }
         } catch (Exception exception) { syncStatus = "Could not save calendar. Click Sync to retry."; if (manual) ShowError(exception.Message); }
         finally { if (!IsDisposed && !shuttingDown) Render(false); worker.Dispose(); }
@@ -852,13 +999,13 @@ namespace LessonLedger {
       var two = new ScheduledLesson { Key = "two", StudentName = "ALEX", StartUtc = "2026-10-03T12:00:00Z", Title = "[lesson] ALEX" }; ledger.Answer(two, student, true);
       Check(ledger.Count(student) == 4 && ledger.Balance(student) == 80, "new rate applied");
       var three = new ScheduledLesson { Key = "three", StudentName = "ALEX", StartUtc = "2026-10-04T12:00:00Z", Title = "[lesson] ALEX" }; ledger.Answer(three, student, false);
-      Check(ledger.Answered("three") && ledger.Count(student) == 4 && ledger.Balance(student) == 80, "No remembered without charge");
+      Check(ledger.Answered(three) && ledger.Count(student) == 4 && ledger.Balance(student) == 80, "No remembered without charge");
       var payment = ledger.Pay(student); Check(payment.Count == 4 && payment.Amount == 80 && ledger.Count(student) == 0 && ledger.Balance(student) == 0, "payment clears both totals");
-      Check(ledger.Answered("one"), "paid lessons cannot reappear"); ledger.Undo(payment); Check(ledger.Count(student) == 4 && ledger.Balance(student) == 80, "undo payment restores exact totals");
+      Check(ledger.Answered(one), "paid lessons cannot reappear"); ledger.Undo(payment); Check(ledger.Count(student) == 4 && ledger.Balance(student) == 80, "undo payment restores exact totals");
       ledger.SetTotals(student, 1, 17); Check(ledger.Count(student) == 1 && ledger.Balance(student) == 17, "edit totals corrects absolute balance");
       payment = ledger.Pay(student); ledger.SetTotals(student, 2, 30); Check(!ledger.CanUndo(payment), "unsafe old payment undo blocked");
       Check(ledger.Match(" alex ") == student, "calendar name matching");
-      var restored = new Ledger(Json.Read<State>(Json.Write(state))); Check(restored.Count(restored.Data.Students[0]) == 2 && restored.Balance(restored.Data.Students[0]) == 30 && restored.Answered("two"), "JSON restart persistence");
+      var restored = new Ledger(Json.Read<State>(Json.Write(state))); Check(restored.Count(restored.Data.Students[0]) == 2 && restored.Balance(restored.Data.Students[0]) == 30 && restored.Answered(two), "JSON restart persistence");
       Check(Time.TrackingStart(state.Settings) == new DateTime(2026, 10, 1, 21, 0, 0, DateTimeKind.Utc), "tracking midnight in Vilnius");
       string folder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "qa", "store-test"); var store = new Store(folder); store.Save(state); store.Save(state);
       Check(File.Exists(store.FilePath + ".bak") && store.Load().Entries.Count == state.Entries.Count, "atomic save and backup");
@@ -887,7 +1034,120 @@ namespace LessonLedger {
       Check(UpcomingLessons.Build(upcomingLedger, new CalendarCache(), now).Count == 0, "upcoming view handles an empty calendar cache");
       upcomingState.Settings.TrackingDate = "2026-10-25";
       Check(UpcomingLessons.Build(upcomingLedger, fixture, now).Count == 0, "upcoming view respects the tracking start date");
-      return ledgerChecks + " ledger checks and " + (assertions - ledgerChecks) + " upcoming lesson checks passed.\r\n";
+      int upcomingChecks = assertions - ledgerChecks;
+      var removalState = new State(); var removalLedger = new Ledger(removalState);
+      var taylor = new Student { Name = "Taylor", CalendarName = "TAYLOR", Price = 30 }; removalState.Students.Add(taylor);
+      removalLedger.SetTotals(taylor, 2, 55); removalLedger.Pay(taylor); removalLedger.SetTotals(taylor, 2, 44);
+      DateTime removalNow = new DateTime(2026, 11, 17, 12, 0, 0, DateTimeKind.Utc);
+      var completed = new ScheduledLesson { Key = "removal-completed", StudentName = "TAYLOR", Title = "[lesson] Taylor", StartUtc = removalNow.AddHours(-2).ToString("o") };
+      removalLedger.Answer(completed, taylor, true);
+      var removalCache = new CalendarCache { Events = new List<ScheduledLesson> { completed,
+        new ScheduledLesson { Key = "removal-due", StudentName = "TAYLOR", Title = "[lesson] Taylor", StartUtc = removalNow.AddHours(-1).ToString("o") },
+        new ScheduledLesson { Key = "removal-future", StudentName = "TAYLOR", Title = "[lesson] Taylor", StartUtc = removalNow.AddDays(1).ToString("o") },
+        new ScheduledLesson { Key = "removal-unknown", StudentName = "Unlisted", Title = "[lesson] Unlisted", StartUtc = removalNow.AddDays(1).ToString("o") }
+      } };
+      string financialRecords = Json.Write(new { Entries = removalState.Entries, Payments = removalState.Payments });
+      Check(removalLedger.PendingLessons(removalCache, removalNow).Select(e => e.Key).SequenceEqual(new string[] { "removal-due" }), "pending questions exclude already answered lessons");
+      var removal = removalLedger.RemoveStudent(taylor);
+      Check(!taylor.Active && removalLedger.Match("TAYLOR") == null && removalLedger.IsRemoved(" taylor "), "removed students are inactive with case-insensitive calendar matching");
+      Check(Json.Write(new { Entries = removalState.Entries, Payments = removalState.Payments }) == financialRecords, "removal preserves every lesson, payment, and balance entry");
+      Check(removal.Kind == "removed" && removalLedger.CanRestoreStudent(removal), "removal creates a restorable history event");
+      Check(removalLedger.PendingLessons(removalCache, removalNow).Count == 0, "removed student calendar events do not reappear as setup questions");
+      Check(UpcomingLessons.Build(removalLedger, removalCache, removalNow).Select(r => r.Key).SequenceEqual(new string[] { "removal-unknown" }), "upcoming view hides removed students but keeps genuinely unknown students");
+      string lifecycleFolder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "qa", "student-lifecycle-test");
+      var lifecycleStore = new Store(lifecycleFolder); lifecycleStore.Save(removalState);
+      removalLedger = new Ledger(lifecycleStore.Load());
+      var savedRemoval = removalLedger.Data.StudentChanges.Single();
+      Check(removalLedger.CanRestoreStudent(savedRemoval) && !removalLedger.Data.Students.Single().Active, "removal history and restore eligibility survive a saved-file reload");
+      removalLedger.RestoreStudent(savedRemoval);
+      var restoredStudent = removalLedger.Data.Students.Single();
+      Check(restoredStudent.Id == taylor.Id && restoredStudent.Active && restoredStudent.Price == 30 && removalLedger.Count(restoredStudent) == 3 && removalLedger.Balance(restoredStudent) == 74, "restore returns the same student, price, unpaid count, and balance");
+      Check(Json.Write(new { Entries = removalLedger.Data.Entries, Payments = removalLedger.Data.Payments }) == financialRecords, "restore does not rewrite financial history");
+      Check(savedRemoval.RestoredBy == removalLedger.Data.StudentChanges.Last().Id && removalLedger.Data.StudentChanges.Last().Kind == "restored" && !removalLedger.CanRestoreStudent(savedRemoval), "restoration is logged and cannot be applied twice");
+      Check(removalLedger.PendingLessons(removalCache, removalNow).Select(e => e.Key).SequenceEqual(new string[] { "removal-due" }) && UpcomingLessons.Build(removalLedger, removalCache, removalNow).Count == 2, "restore resumes unanswered questions and upcoming lessons without reasking completed ones");
+      string beforeRepeatedRestore = Json.Write(removalLedger.Data); bool repeatBlocked = false;
+      try { removalLedger.RestoreStudent(savedRemoval); } catch (InvalidOperationException) { repeatBlocked = true; }
+      Check(repeatBlocked && Json.Write(removalLedger.Data) == beforeRepeatedRestore, "repeated restoration is rejected without changing records");
+      var newerRemoval = removalLedger.RemoveStudent(restoredStudent);
+      Check(!removalLedger.CanRestoreStudent(savedRemoval) && removalLedger.CanRestoreStudent(newerRemoval), "only the latest removal can be restored after removing a student again");
+      string beforeRepeatedRemoval = Json.Write(removalLedger.Data); bool removeBlocked = false;
+      try { removalLedger.RemoveStudent(restoredStudent); } catch (InvalidOperationException) { removeBlocked = true; }
+      Check(removeBlocked && Json.Write(removalLedger.Data) == beforeRepeatedRemoval, "removing an already removed student is rejected without duplicate events");
+      var pat = new Student { Name = "Pat", CalendarName = "PAT", Price = 20 }; removalLedger.Data.Students.Add(pat);
+      removalLedger.SetTotals(pat, 1, 20); var patPayment = removalLedger.Pay(pat); var patRemoval = removalLedger.RemoveStudent(pat);
+      Check(removalLedger.CanUndo(patPayment), "student removal does not invalidate an otherwise eligible payment undo");
+      removalLedger.Undo(patPayment); removalLedger.RestoreStudent(patRemoval);
+      Check(pat.Active && removalLedger.Count(pat) == 1 && removalLedger.Balance(pat) == 20, "restoring a student retains subsequent legitimate balance corrections");
+      var legacyState = Json.Read<State>(Json.Write(new { Schema = 1, Sequence = 0, Settings = new Settings(), Students = new Student[] { new Student { Name = "Legacy", CalendarName = "LEGACY", Price = 10 } }, Entries = new Entry[0], Payments = new Payment[0] }));
+      Check(new Ledger(legacyState).Data.StudentChanges.Count == 0 && legacyState.Students.Single().Active, "existing schema-1 ledgers load without a student-change history field");
+      lifecycleStore.Save(removalLedger.Data); var lifecycleReload = new Ledger(lifecycleStore.Load());
+      Check(lifecycleReload.CanRestoreStudent(lifecycleReload.Data.StudentChanges.First(c => c.Id == newerRemoval.Id)) && !lifecycleReload.CanRestoreStudent(lifecycleReload.Data.StudentChanges.First(c => c.Id == savedRemoval.Id)), "latest-removal protection survives another save and reload");
+      int removalChecks = assertions - ledgerChecks - upcomingChecks;
+      CheckReminderRegressions();
+      return ledgerChecks + " ledger checks, " + upcomingChecks + " upcoming lesson checks, " + removalChecks +
+        " student removal/restore checks and " + (assertions - ledgerChecks - upcomingChecks - removalChecks) + " reminder and accounting regression checks passed.\r\n";
+    }
+    static ScheduledLesson TestLesson(string key, string name, string start) {
+      return new ScheduledLesson { Key = key, SeriesKey = "test-series", StudentName = name, Title = "[lesson] " + name, StartUtc = start };
+    }
+    static void CheckReminderRegressions() {
+      var ledger = new Ledger(new State());
+      var student = new Student { Name = "Alex Lee", CalendarName = "Alex  Lee", Price = 25 };
+      ledger.Data.Students.Add(student);
+      var earlier = TestLesson("moved", "Alex Lee", "2026-11-20T11:00:00Z");
+      var moved = TestLesson("moved", "Alex Lee", "2026-11-26T14:00:00Z");
+      var now = Time.Utc("2026-11-26T14:15:00Z");
+      ledger.Answer(earlier, student, false);
+      Check(ledger.Answered(TestLesson("moved", "Alex Lee", "2026-11-20T13:00:00+02:00")), "a skip matches the same time regardless of UTC formatting");
+      Check(ledger.PendingLessons(new CalendarCache { Events = new List<ScheduledLesson> { moved } }, now).Single() == moved, "a previously skipped lesson can prompt at its new time");
+      ledger.Answer(moved, student, true);
+      var paid = ledger.Pay(student);
+      var movedAgain = TestLesson("moved", "Alex Lee", "2026-11-27T14:00:00Z");
+      ledger.Answer(movedAgain, student, true);
+      Check(ledger.Answered(movedAgain) && paid.Amount == 25 && ledger.Balance(student) == 0, "moving a completed paid lesson cannot charge it again");
+      var laterSkip = TestLesson("later", "Alex Lee", "2026-11-27T15:00:00Z");
+      ledger.Answer(laterSkip, student, false);
+      ledger.RecordAlreadyCounted(TestLesson("separately-counted", "Alex Lee", "2026-11-27T16:00:00Z"), student);
+      Check(ledger.CanUndo(paid), "zero-value calendar answers do not block payment undo");
+      ledger.Undo(paid);
+      Check(ledger.Balance(student) == 25 && ledger.Count(student) == 1, "payment undo restores the charged lesson only");
+      Check(ledger.Match(" ALEX LEE ") == student, "calendar matching normalizes internal spaces");
+      var unrelated = TestLesson("unknown", "Morgan", "2026-11-26T13:00:00Z");
+      ledger.Answer(unrelated, null, false);
+      Check(ledger.Data.Students.Count == 1 && ledger.Data.Entries.Last().CalendarStudentName == "Morgan" && ledger.Answered(unrelated), "declining an unmatched event records its name without adding a student");
+      var alreadyCounted = TestLesson("manual", "Alex Lee", "2026-11-26T13:30:00Z");
+      ledger.SetTotals(student, 2, 50);
+      ledger.RecordAlreadyCounted(alreadyCounted, student);
+      ledger.Answer(alreadyCounted, student, true);
+      Check(ledger.Data.Entries.Last().Kind == "already-counted" && ledger.Count(student) == 2 && ledger.Balance(student) == 50, "already counted closes the reminder without adding another charge");
+      var store = new Store(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "qa", "reminder-test"));
+      store.Save(ledger.Data);
+      ledger = new Ledger(store.Load());
+      Check(ledger.Answered(earlier) && ledger.Answered(movedAgain) && ledger.Answered(alreadyCounted), "old skip, completed lesson and manual acknowledgement survive reload");
+
+      var due = TestLesson("missing", "Alex Lee", "2026-11-26T14:00:00Z");
+      var future = TestLesson("future", "Alex Lee", "2026-11-28T14:00:00Z");
+      var previous = new CalendarCache { Events = new List<ScheduledLesson> { due, future } };
+      var fresh = new CalendarCache();
+      fresh.RetainMissingDueLessons(previous, ledger, now);
+      Check(fresh.Events.Count == 0 && fresh.RetainedLessons.Single() == due && ledger.PendingLessons(fresh, now).Single() == due, "omissions retain only due unanswered lessons without adding them to Upcoming");
+      var reloaded = Json.Read<CalendarCache>(Json.Write(fresh));
+      var secondSync = new CalendarCache();
+      secondSync.RetainMissingDueLessons(reloaded, ledger, now);
+      Check(ledger.PendingLessons(secondSync, now).Single().Key == due.Key, "retained reminders survive another sync and restart");
+      var cancelled = new CalendarCache { ExcludedEventKeys = new List<string> { due.Key } };
+      cancelled.RetainMissingDueLessons(reloaded, ledger, now);
+      Check(cancelled.RetainedLessons.Count == 0, "explicit cancellation clears a retained reminder");
+      var cancelledSeries = new CalendarCache { CancelledSeriesKeys = new List<string> { due.SeriesKey } };
+      cancelledSeries.RetainMissingDueLessons(reloaded, ledger, now);
+      Check(cancelledSeries.RetainedLessons.Count == 0, "a cancelled series clears retained instances");
+      var rescheduled = new CalendarCache { Events = new List<ScheduledLesson> { TestLesson(due.Key, "Alex Lee", future.StartUtc) } };
+      rescheduled.RetainMissingDueLessons(reloaded, ledger, now);
+      Check(rescheduled.RetainedLessons.Count == 0 && ledger.PendingLessons(rescheduled, now).Count == 0, "an event moved to the future replaces the old reminder");
+      ledger.Answer(due, ledger.Match(due.StudentName), false);
+      var afterAnswer = new CalendarCache();
+      afterAnswer.RetainMissingDueLessons(secondSync, ledger, now);
+      Check(afterAnswer.RetainedLessons.Count == 0, "answered reminders are pruned on the next sync");
     }
   }
 }

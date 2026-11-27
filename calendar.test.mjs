@@ -76,6 +76,46 @@ test('unrelated dense series do not prevent syncing tutoring lessons', () => {
   ), config);
   assert.equal(output.length, 1);
 });
+test('an untagged event with a missing timezone definition cannot block lessons', () => {
+  const report = {};
+  const output = expandCalendar(wrap(
+    event('imported', 'Dentist', ';TZID=Custom/ImportedZone:20261002T170000'),
+    event('lesson', '[lesson] Alex', ':20261002T170000Z')
+  ), config, report);
+  assert.equal(output.length, 1);
+  assert.equal(output[0].StudentName, 'Alex');
+  assert.equal(report.SkippedCalendarGroups, 0);
+});
+test('an invalid tagged timezone is reported without discarding other lessons', () => {
+  const report = {};
+  const output = expandCalendar(wrap(
+    event('imported', '[lesson] Alex', ';TZID=Custom/ImportedZone:20261002T170000'),
+    event('lesson', '[lesson] Jamie', ':20261002T170000Z')
+  ), config, report);
+  assert.equal(output.length, 1);
+  assert.equal(output[0].StudentName, 'Jamie');
+  assert.equal(report.SkippedCalendarGroups, 1);
+});
+test('a cancelled master suppresses detached moved lessons and identifies old cached occurrences', () => {
+  const rules = ['RRULE:FREQ=WEEKLY;COUNT=3'];
+  const master = event('series', '[lesson] Alex', ':20261002T170000Z', rules);
+  const moved = event('series', '[lesson] Alex', ':20261010T180000Z', ['RECURRENCE-ID:20261009T170000Z']);
+  const before = expandCalendar(wrap(master, moved), config);
+  const report = {};
+  const after = expandCalendar(wrap(event('series', '[lesson] Alex', ':20261002T170000Z', [...rules, 'STATUS:CANCELLED']), moved), config, report);
+  assert.equal(after.length, 0);
+  assert.ok(before.every(lesson => report.ExcludedEventKeys.includes(lesson.Key)));
+  assert.deepEqual(report.CancelledSeriesKeys, [before[0].SeriesKey]);
+});
+test('a minimal THISANDFUTURE cancellation removes its range without throwing', () => {
+  const master = event('range', '[lesson] Jamie', ':20261002T170000Z', ['RRULE:FREQ=WEEKLY;COUNT=4']);
+  const cancel = ['BEGIN:VEVENT', 'UID:range', 'RECURRENCE-ID;RANGE=THISANDFUTURE:20261009T170000Z', 'STATUS:CANCELLED', 'END:VEVENT'].join('\r\n');
+  const before = expandCalendar(wrap(master), config);
+  const report = {};
+  const after = expandCalendar(wrap(master, cancel), config, report);
+  assert.deepEqual(after.map(lesson => lesson.Key), [before[0].Key]);
+  assert.ok(before.slice(1).every(lesson => report.ExcludedEventKeys.includes(lesson.Key)));
+});
 test('feed is restricted to Google HTTPS iCal addresses', () => {
   assert.equal(validateFeedUrl('https://calendar.google.com/calendar/ical/example/private-example/basic.ics').hostname, 'calendar.google.com');
   for (const url of ['http://calendar.google.com/calendar/ical/a/basic.ics', 'https://evil.example/basic.ics', 'https://calendar.google.com/calendar/ical/a/basic.ics?q=secret', 'https://calendar.google.com.evil.example/calendar/ical/a/basic.ics']) assert.throws(() => validateFeedUrl(url));

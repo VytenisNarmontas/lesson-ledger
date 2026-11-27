@@ -19,7 +19,7 @@ Copy-Item -LiteralPath (Get-Command node.exe -CommandType Application).Source -D
 
 If using the portable Node distribution, copy its `node.exe` into `vendor` manually and run the last two commands. Keep the rest of the repository alongside the built executable: the calendar helper and its parser are needed for sync.
 
-The published source excludes Node's executable and generated app binaries. Locally, `vendor/node.exe` and the built `.exe` are ignored by Git. This update was tested with Node.js 24.22.1.
+The published source excludes Node's executable and generated app binaries. Locally, `vendor/node.exe` and the built `.exe` are ignored by Git. The reliability update was tested with Node.js 24.22.3.
 
 ## Try the fictional demo first
 
@@ -36,6 +36,7 @@ This opens a normal preview window with **Alex, Jamie, Morgan, and Taylor**, fic
 - Press **Paid** for Alex: the unpaid balance and count clear.
 - Open **History**, select the payment, and use **Undo selected payment** to restore it.
 - Use **Edit** to try a balance correction.
+- For a lesson already entered separately, **Already counted** closes its reminder without changing the unpaid count or amount.
 - Open **Upcoming** to see five fictional future events. The list uses current lesson prices, and unmatched Jordan remains visible as **Student not added**.
 
 To recreate the sample records, close the preview and run the preparation command with `--reset`. This replaces the fictional demo ledger and cache only. The demo does not contain a calendar address.
@@ -55,14 +56,24 @@ Launch normally, then:
 1. Use **+ Student** to add each student. Set a display name, calendar name, and price per lesson. Enter any existing unpaid count and amount separately; they need not equal the current price multiplied by the count.
 2. Open **Settings**. In Google Calendar's settings, choose your calendar, then **Integrate calendar → Secret address in iCal format**. Paste that address into the app. [Google's instructions](https://support.google.com/calendar/answer/37648) explain this read-only calendar feed and keeping its address private.
 3. Set the **tracking start date** to suit your records. The current default is **2026-10-02**; it is not automatically today's date.
-4. Tag events as `[lesson] Alex`, using the student's Calendar name after the marker. Matching ignores case. The marker can be changed in Settings.
+4. Tag events as `[lesson] Alex`, using the student's Calendar name after the marker. Matching ignores case and extra whitespace, including repeated spaces inside a name. The marker can be changed in Settings.
 5. Save, then use **Sync**. The app also attempts a refresh about every five minutes and checks for due questions about every 15 seconds.
 
 The app reads events and does not edit your calendar. It tracks tagged timed events, including recurring lessons and moved occurrences. Untagged, cancelled, all-day, and `[ignore]` events are excluded. The `[ignore]` marker is the generic exclusion used by this publication copy.
 
-An unanswered event becomes a question at its start time, not its end. **Yes** records one lesson at the current student price; **No** records a skipped lesson. Event duration does not automatically reduce the price. Cached questions can be answered offline; catching up on events not yet downloaded requires a successful sync.
+An unanswered event becomes a question at its start time, not its end. **Yes** records one lesson at the current student price. **No** records a skipped lesson at that scheduled time; moving the same event to a different time can make it due again. Event duration does not automatically reduce the price. Cached questions can be answered offline; catching up on events not yet downloaded requires a successful sync.
 
-If an earlier lesson is already included in an opening balance and also appears as a due question, answer No for that occurrence so it is not charged twice.
+If a lesson is already included in an opening balance or was entered separately through Edit, choose **Already counted**. It records an acknowledgement in History with no additional charge. A lesson confirmed Yes or marked Already counted does not prompt or charge again when that same calendar event moves. A separate calendar event with a different identity is a separate lesson.
+
+Declining an unmatched lesson records its calendar name without creating a student. If multiple active records match the same normalized calendar name, the app leaves the lesson unmatched rather than guessing which student to charge.
+
+## Reschedules, cancellations and incomplete syncs
+
+- A due, unanswered lesson missing from the next sync is retained in the saved cache. Its question says **Missing from latest calendar sync** until it is answered or the calendar supplies an update.
+- A rescheduled event replaces the old reminder with its new time. A No answer applies only to the original time; completed or Already counted lessons remain closed.
+- Explicit cancellations clear reminders, including cancelled series and **this and future** cancellations. If a feed silently omits a lesson without cancellation information, the retained reminder is intentional: review it before choosing No or Already counted.
+- Unsupported time zones are isolated by event group. Other lessons can still sync, and the widget/Upcoming view reports that some calendar events could not be read. A retained reminder from an unreadable group may still need review.
+- The five-minute sync schedule and 15-second reminder checks continue while dialogs are open. Opening Upcoming itself does not force a new download.
 
 This version uses **Europe/Vilnius** for lesson display, tracking-date boundaries, and floating calendar times. The Windows timezone identifier is `FLE Standard Time`. Choosing another currency changes its label only; it does not convert amounts.
 
@@ -72,11 +83,11 @@ The **Upcoming** button shares the widget's existing action row with **+ Student
 
 - Rows are sorted by the actual start instant, including timestamps with different timezone offsets. Displayed dates and times use Europe/Vilnius and follow its daylight-saving rules.
 - Only downloaded events at or after both now and the configured tracking start are included. A future event remains visible even if it already has a recorded lesson answer.
-- Student matching uses the saved calendar name, ignoring surrounding whitespace and case. The original event title is displayed separately.
+- Student matching uses the saved calendar name, ignoring extra whitespace and case. The original event title is displayed separately. Removed students are hidden; genuinely unknown students remain visible.
 - Expected pay is the matched student's current lesson price, not their existing balance, a historical charge, or a duration-based calculation. Unknown students show **Student not added**; non-positive or missing prices show **Price not set**. These rows are kept in the list without an invented amount.
 - The header shows the last successful sync time and whether a sync is in progress. The view refreshes from the updated in-memory cache when a background sync finishes; an unchanged row set is retained without rebuilding it.
 
-Opening the list does not start another download. Use **Sync** on the widget to fetch updates. The existing fetch window ends up to **35 days after the sync**, so events beyond that horizon are not available in this view. Without a successful sync, the list explains how to connect a calendar; an empty synced cache shows a separate no-upcoming-lessons message.
+Opening the list does not start another download. Use **Sync** on the widget to fetch updates. The existing fetch window ends up to **35 days after the sync**, so events beyond that horizon are not available in this view. Retained missing due reminders do not become future Upcoming rows. Without a successful sync, the list explains how to connect a calendar; an empty synced cache shows a separate no-upcoming-lessons message.
 
 This view changes no balances, lesson decisions, payments, calendar events, storage schema, or startup settings. Actual charges still require the usual confirmation workflow.
 
@@ -90,7 +101,15 @@ This view changes no balances, lesson decisions, payments, calendar events, stor
 
 **Paid** records receipt of the student's entire outstanding balance and clears their displayed unpaid totals. It does not transfer money. Use Edit for a partial amount rather than Paid.
 
-History preserves entries and payments. **Undo selected payment** is available only when that student has no newer ledger entries or active payments. Other corrections use Edit; History is not a general undo button for every action.
+History preserves entries and payments. **Undo selected payment** is available only when that student has no newer balance-changing entries or active payments. A later No or Already counted answer has zero count and amount, so it does not block an otherwise eligible undo. Other corrections use Edit; History is not a general undo button for every action.
+
+## Remove and restore a student
+
+Open the student's **Edit** dialog and choose **Remove student**. This ignores unsaved edits and hides that student from the widget, its total owed, Upcoming and due questions. Prices, unpaid balances, answered lessons and payment history are retained; Google Calendar is unchanged.
+
+To restore them, open **History**, select their **Student removed** row and choose **Restore student**. The same record returns with its saved details and current balance, and unanswered lessons can appear again. Both actions are recorded in History. A removal can be restored only once, and an older removal cannot undo a newer one. The calendar name stays reserved while removed; restore the existing student instead of adding a duplicate.
+
+Existing schema-1 ledger files load without a student-change history field. New removal/restoration history and calendar acknowledgement details are saved locally. Keep a backup before changing versions; loading newer records in an older executable was not tested.
 
 ## Desktop behaviour and startup
 
@@ -100,7 +119,7 @@ The right-click and system tray menus provide **Settings**, **Sync now**, **Reat
 
 Automatic startup is optional in Settings. It creates a sign-in task for the current Windows user, pointing at this executable. Disable it before moving the app folder, then enable it again from the new location. Running the normal executable again opens Settings for the existing instance.
 
-The widget grows with the student list. Very large lists and a wide range of monitor/DPI combinations have not been verified.
+The widget grows with the student list up to the available working area. Beyond that, only the student list scrolls; the action buttons and confirmation card remain reachable. A 28-student fictional preview was checked for this update. A wider range of monitor/DPI combinations remains unverified.
 
 ## Data and manual backup
 
@@ -108,9 +127,9 @@ Records stay in the app folder:
 
 | File | Purpose |
 | --- | --- |
-| `Data/ledger.json` | Students, lesson decisions, corrections, and payments |
+| `Data/ledger.json` | Students, lesson decisions, corrections, payments, and removal/restoration history |
 | `Data/ledger.json.bak` | The previous successful ledger save |
-| `Data/calendar.json` | Downloaded, filtered calendar events |
+| `Data/calendar.json` | Downloaded calendar events, cancellation metadata, and retained due reminders |
 | `Data/calendar-link.dat` | Calendar address encrypted for the current Windows user |
 
 The ledger and cache are ordinary local JSON. Only the private calendar address is encrypted. Keep all of these files out of public repositories and screenshots.
@@ -127,6 +146,8 @@ Start-Process -FilePath .\LessonLedger.exe -ArgumentList '--self-test' -Wait -Wi
 Get-Content .\test-results.txt
 ```
 
-The calendar suite checks filtering, recurrence, rescheduling, cancellations, daylight-saving changes, and feed-address restrictions. The ledger checks exercise confirmations, prices, payments, undo rules, saving, and encryption with test records. The upcoming checks cover filtering, chronological ordering across offsets, calendar-name matching, original titles, current prices, missing information, unchanged accounting state, empty caches, and the tracking date. They write only local test output and isolated `qa` records.
+The calendar suite checks filtering, recurrence, rescheduling, cancellations, daylight-saving changes, unsupported time zones, and feed-address restrictions. The executable checks cover accounting, Upcoming, student removal/restoration, rescheduled No answers, completed-event deduplication, Already counted, safe payment undo, whitespace matching, unmatched names, retained reminders and saved-file compatibility. They write only local test output and isolated `qa` records.
 
-The Upcoming update passed **10 calendar tests, 15 ledger checks, and 8 upcoming-lesson checks**. Fictional-data preview and dialog checks covered the four-button layout, confirmation, missing students and prices, cache refresh while open, retained unchanged rows, and empty/no-sync messages. Additional checks covered the repeated daylight-saving hour and future events with existing answers. A fresh real calendar connection, a complete Windows reboot, and disaster recovery were not tested during this publication update.
+The reliability publication copy built successfully and passed **14 calendar tests and 56 executable self-checks**: 15 ledger, 8 Upcoming, 18 removal/restore, and 15 reminder/accounting regression checks. Native offline preview checks covered confirmation, a scrollable 28-student list with reachable actions, and Already counted closing a reminder without changing balances.
+
+The owner separately reported successful syncing in the updated live widget after local testing. This publication review used fictional data and did not reconnect the private calendar. Full Windows reboot, off-device recovery, and broad monitor/DPI coverage remain unverified.

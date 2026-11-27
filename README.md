@@ -23,13 +23,21 @@ I wanted a small widget that stayed on the desktop and handled the repetitive pa
 ## How I use it
 
 1. **Mark a lesson in Calendar**, for example `[lesson] Alex`.
-2. **Confirm it in the widget** when its scheduled start arrives. Yes adds one lesson at that student's current price; No records that it did not happen without adding a charge.
+2. **Confirm it in the widget** when its scheduled start arrives. Yes adds one lesson at that student's current price; No records that it did not happen at that time. **Already counted** closes a reminder for a lesson I entered separately without adding another charge.
 3. **Check the unpaid totals** for each student and the combined amount at the top.
 4. **Press Paid after receiving the full balance.** The unpaid count and amount clear, while the records stay in History.
 
 For shorter lessons and other small corrections, I use **Edit** to adjust the current balance. There is no dedicated partial-lesson button, but this is enough for how I use it.
 
-The widget normally sits behind other application windows, ready when I show the desktop. It checks the calendar periodically and keeps unanswered questions available until I deal with them.
+The widget normally sits behind other application windows, ready when I show the desktop. It checks the calendar periodically and keeps unanswered questions available until I deal with them. If the student list becomes taller than the screen, the list scrolls while the buttons and confirmation card stay reachable.
+
+## When the schedule changes
+
+Lessons move, so a **No** applies to the scheduled time I answered. If that event is rescheduled, the widget can ask again. A completed lesson, including one marked Already counted, is still counted only once when its event moves.
+
+If a sync leaves out a due, unanswered lesson, its reminder stays with a **Missing from latest calendar sync** note. An explicit cancellation clears it; a reschedule uses the new time. Cancelled series and “this and future” cancellations are handled too. An unsupported time zone in one tagged event group produces a partial-sync warning while other lessons can still arrive.
+
+Sync and reminder checks continue while dialogs are open. Calendar changes can still take time to appear in Google's feed.
 
 ## A look at the lessons ahead
 
@@ -43,7 +51,9 @@ Expected pay uses each student's current lesson price. Opening the list adds no 
 
 ## History makes it easier to correct mistakes
 
-History records lesson confirmations, skipped lessons, balance corrections, and payments. An eligible payment can be undone to restore the previous unpaid balance. If that student has newer changes, I use Edit instead.
+History records lesson confirmations, skipped lessons, Already counted acknowledgements, balance corrections, and payments. An eligible payment can be undone to restore the previous unpaid balance. A later No or Already counted answer does not block undo because it changes no balance; newer balance changes or active payments still do.
+
+**Remove student** in Edit hides a student and their unpaid balance from the widget without deleting their records or changing Calendar. To bring them back, I select their removal row in History and use **Restore student**. Their saved price, balance and history return with them.
 
 [![History with a fictional payment selected and the Undo button available.](media/history-preview.png)](media/history.png)
 
@@ -53,7 +63,7 @@ History records lesson confirmations, skipped lessons, balance corrections, and 
 
 I built the initial app in **one sitting, around October 2026**, with AI writing the code. The idea and the workflow came from me. I tried the app, explained what I liked and what got in the way, and asked the chat to change it until it suited my routine.
 
-The refinements were mostly practical: getting the actual desktop widget to draw properly, improving startup, showing every student without scrolling, removing an empty confirmation card, and stopping the student list from flashing during sync.
+The refinements were mostly practical: getting the actual desktop widget to draw properly, improving startup, removing an empty confirmation card, and stopping the student list from flashing during sync. It originally grew to show every student without scrolling; larger lists now scroll within the available screen space. Later changes added student removal/restoration and made reminders cope better with rescheduling and incomplete syncs.
 
 I have been using it regularly, and it works well for me. Being able to look back through the history and undo a payment is one of the parts I appreciate most.
 
