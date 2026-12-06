@@ -63,14 +63,18 @@ The app reads events and does not edit your calendar. It tracks tagged timed eve
 
 An unanswered event becomes a question at its start time, not its end. **Yes** records one lesson at the current student price. **No** records a skipped lesson at that scheduled time; moving the same event to a different time can make it due again. Event duration does not automatically reduce the price. Cached questions can be answered offline; catching up on events not yet downloaded requires a successful sync.
 
-If a lesson is already included in an opening balance or was entered separately through Edit, choose **Already counted**. It records an acknowledgement in History with no additional charge. A lesson confirmed Yes or marked Already counted does not prompt or charge again when that same calendar event moves. A separate calendar event with a different identity is a separate lesson.
+If a lesson is already included in an opening balance or was entered separately through Edit, choose **Already counted**. It records an acknowledgement in History with no additional charge. Answers match both the event ID and its scheduled start instant. The same instant written with a different timezone offset is still the same slot and cannot be charged twice.
+
+Dragging a counted event to another day keeps its ID. When the new slot becomes due, the reminder shows the earlier counted date and asks **Separate lesson?** Choose **Add** if both lessons happened: this records a new charge while preserving the original lesson and any payment. Choose **Already counted** if this is the same lesson moved to another time, or if you entered the new lesson separately. Choose **No** if the new slot did not happen. Nothing is charged automatically.
+
+If both lessons are still ahead, create or duplicate an event so Calendar retains both slots. The widget cannot reconstruct an earlier lesson it never downloaded or recorded.
 
 Declining an unmatched lesson records its calendar name without creating a student. If multiple active records match the same normalized calendar name, the app leaves the lesson unmatched rather than guessing which student to charge.
 
 ## Reschedules, cancellations and incomplete syncs
 
 - A due, unanswered lesson missing from the next sync is retained in the saved cache. Its question says **Missing from latest calendar sync** until it is answered or the calendar supplies an update.
-- A rescheduled event replaces the old reminder with its new time. A No answer applies only to the original time; completed or Already counted lessons remain closed.
+- A rescheduled event replaces the old reminder with its new time. Answers apply only to their recorded slot. If that event was counted at another time, the new reminder offers **Add** or **Already counted**; neither choice changes the original lesson. Moving it back to an answered slot does not charge that slot again.
 - Explicit cancellations clear reminders, including cancelled series and **this and future** cancellations. If a feed silently omits a lesson without cancellation information, the retained reminder is intentional: review it before choosing No or Already counted.
 - Unsupported time zones are isolated by event group. Other lessons can still sync, and the widget/Upcoming view reports that some calendar events could not be read. A retained reminder from an unreadable group may still need review.
 - The five-minute sync schedule and 15-second reminder checks continue while dialogs are open. Opening Upcoming itself does not force a new download.
@@ -119,7 +123,7 @@ The right-click and system tray menus provide **Settings**, **Sync now**, **Reat
 
 Automatic startup is optional in Settings. It creates a sign-in task for the current Windows user, pointing at this executable. Disable it before moving the app folder, then enable it again from the new location. Running the normal executable again opens Settings for the existing instance.
 
-The widget grows with the student list up to the available working area. Beyond that, only the student list scrolls; the action buttons and confirmation card remain reachable. A 28-student fictional preview was checked for this update. A wider range of monitor/DPI combinations remains unverified.
+The widget grows with the student list up to the available working area. Beyond that, only the student list scrolls; the action buttons and confirmation card remain reachable. A 28-student fictional preview was checked for the November reliability update. A wider range of monitor/DPI combinations remains unverified.
 
 ## Data and manual backup
 
@@ -146,8 +150,10 @@ Start-Process -FilePath .\LessonLedger.exe -ArgumentList '--self-test' -Wait -Wi
 Get-Content .\test-results.txt
 ```
 
-The calendar suite checks filtering, recurrence, rescheduling, cancellations, daylight-saving changes, unsupported time zones, and feed-address restrictions. The executable checks cover accounting, Upcoming, student removal/restoration, rescheduled No answers, completed-event deduplication, Already counted, safe payment undo, whitespace matching, unmatched names, retained reminders and saved-file compatibility. They write only local test output and isolated `qa` records.
+The calendar suite checks filtering, recurrence, rescheduling, cancellations, daylight-saving changes, unsupported time zones, and feed-address restrictions. The executable checks cover accounting, Upcoming, student removal/restoration, rescheduled answers, separate completed slots sharing an event ID, Already counted, safe payment undo, whitespace matching, unmatched names, retained reminders and saved-file compatibility. Moved-slot checks include equivalent timezone offsets, charging each slot once, preserving an earlier payment, and saving/reloading both slots. They write only local test output and isolated `qa` records.
 
-The reliability publication copy built successfully and passed **14 calendar tests and 56 executable self-checks**: 15 ledger, 8 Upcoming, 18 removal/restore, and 15 reminder/accounting regression checks. Native offline preview checks covered confirmation, a scrollable 28-student list with reachable actions, and Already counted closing a reminder without changing balances.
+The **6 December 2026 moved-slot update** built successfully and passed **14 calendar tests and 60 executable self-checks**: 15 ledger, 8 Upcoming, 18 removal/restore, and 19 reminder/accounting regression checks. These were background automated checks; no new desktop/UI or live-calendar testing was run during this publication review.
 
-The owner separately reported successful syncing in the updated live widget after local testing. This publication review used fictional data and did not reconnect the private calendar. Full Windows reboot, off-device recovery, and broad monitor/DPI coverage remain unverified.
+The earlier November reliability update passed 56 executable checks and the same 14 calendar tests. Its native offline preview checks covered confirmation, a scrollable 28-student list with reachable actions, and Already counted closing a reminder without changing balances.
+
+For the December fix, the owner separately reported a fictional-data preview of the new prompt and no-charge option, followed by a live sync in which the previously suppressed reminder appeared. Full Windows reboot, off-device recovery, and broad monitor/DPI coverage remain unverified.

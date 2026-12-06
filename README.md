@@ -33,7 +33,9 @@ The widget normally sits behind other application windows, ready when I show the
 
 ## When the schedule changes
 
-Lessons move, so a **No** applies to the scheduled time I answered. If that event is rescheduled, the widget can ask again. A completed lesson, including one marked Already counted, is still counted only once when its event moves.
+Dragging an event to another day keeps its calendar ID. That caused a missed reminder when a Thursday lesson had happened and the same event was moved to Sunday for another lesson. The widget now matches answers to **both the event ID and scheduled start time**.
+
+When a previously counted event moves, its due reminder shows the earlier counted date and asks **Separate lesson?** I choose **Add** if both lessons happened, or **Already counted** if I only moved the same lesson or entered the new lesson separately. No extra charge is added automatically, and answering the same slot again cannot charge it twice. A **No** answer also applies only to its scheduled time.
 
 If a sync leaves out a due, unanswered lesson, its reminder stays with a **Missing from latest calendar sync** note. An explicit cancellation clears it; a reschedule uses the new time. Cancelled series and “this and future” cancellations are handled too. An unsupported time zone in one tagged event group produces a partial-sync warning while other lessons can still arrive.
 
